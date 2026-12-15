@@ -1,0 +1,45 @@
+name: Release WeHearDiagnostic
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Extract version from tag
+        id: version
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build and generate update manifest
+        shell: pwsh
+        run: |
+          $repoUrl = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}"
+          .\scripts\publish-release.ps1 `
+            -Version "${{ steps.version.outputs.version }}" `
+            -BaseDownloadUrl $repoUrl `
+            -ReleaseNotes "Release ${{ github.ref_name }}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-artifacts/${{ steps.version.outputs.version }}/WeHearDiagnostic.exe
+            release-artifacts/${{ steps.version.outputs.version }}/update-manifest.json
+          generate_release_notes: true

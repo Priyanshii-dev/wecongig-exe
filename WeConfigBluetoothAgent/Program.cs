@@ -15,6 +15,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
+using WeConfigBluetoothAgent.Updater;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Enumeration;
 // dotnet publish -c Release -f net8.0-windows10.0.19041.0 -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish
@@ -77,6 +78,8 @@ namespace WeConfigBluetoothAgent
         private const int HEALTH_PORT = 47831;
         private static TcpListener _healthListener;
         private static CancellationTokenSource _healthListenerCts;
+        private static UpdateService _updateService;
+        private static volatile bool _isDiagnosticBusy;
 
       private static string GetBaseUrl(string environments) => environments switch
 {
@@ -106,8 +109,14 @@ namespace WeConfigBluetoothAgent
             string targetExePath = Path.Combine(appDataFolder, "WeHearDiagnostic.exe");
             string currentExePath = Process.GetCurrentProcess().MainModule.FileName;
 
+            if (args.Any(a => string.Equals(a, "--version", StringComparison.OrdinalIgnoreCase)))
+            {
+                Console.WriteLine(CURRENT_VERSION);
+                return;
+            }
+
             bool isRunningFromAppData = currentExePath.Equals(targetExePath, StringComparison.OrdinalIgnoreCase);
-            bool isBrowserTriggered = args.Length > 0 && args[0].Contains("session=", StringComparison.OrdinalIgnoreCase);
+            bool isBrowserTriggered = args.Any(a => a.Contains("session=", StringComparison.OrdinalIgnoreCase));
 
             if (!isRunningFromAppData)
             {
@@ -139,16 +148,43 @@ namespace WeConfigBluetoothAgent
                 return;
             }
 
+            _updateService = new UpdateService(appDataFolder, targetExePath, CURRENT_VERSION);
+            _updateService.CompletePendingUpdateOnStartup(args);
+
+            if (args.Any(a => string.Equals(a, "--check-update", StringComparison.OrdinalIgnoreCase)))
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+                bool restarted = await _updateService.CheckDownloadAndApplyIfReadyAsync(
+                    () => false,
+                    newVersion => UpdateService.LaunchUpdatedProcess(targetExePath, CURRENT_VERSION),
+                    cts.Token);
+                if (restarted)
+                {
+                    return;
+                }
+                return;
+            }
+
             if (!isBrowserTriggered)
             {
                 RegisterBrowserProtocol(currentExePath);
-                // Keeps the agent available quietly when started without a protocol URL.
-                await Task.Delay(Timeout.Infinite);
+                using var backgroundCts = new CancellationTokenSource();
+                // Keeps the agent available quietly when started without a protocol URL,
+                // while periodically checking for and applying verified updates.
+                await _updateService.RunBackgroundUpdateLoopAsync(
+                    () => _isDiagnosticBusy,
+                    newVersion =>
+                    {
+                        UpdateService.LaunchUpdatedProcess(targetExePath, CURRENT_VERSION);
+                        backgroundCts.Cancel();
+                    },
+                    backgroundCts.Token);
                 return;
             }
 
             var launchParams = ExtractQueryParams(args);
             string launchSessionId = launchParams.GetValueOrDefault("session", "");
+            _isDiagnosticBusy = true;
             StartHealthServer(launchSessionId);
 
             try
@@ -160,13 +196,24 @@ namespace WeConfigBluetoothAgent
             }
             finally
             {
+                _isDiagnosticBusy = false;
                 StopHealthServer();
             }
+
+            // Check and apply updates only after Bluetooth diagnostics and health acknowledgement finish.
+            try
+            {
+                using var postRunUpdateCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                await _updateService.CheckDownloadAndApplyIfReadyAsync(
+                    () => _isDiagnosticBusy,
+                    newVersion => UpdateService.LaunchUpdatedProcess(targetExePath, CURRENT_VERSION),
+                    postRunUpdateCts.Token);
+            }
+            catch { }
         }
 
         private static void HandleInstallationOrUpgrade(string sourceExe, string targetExe, string targetFolder)
         {
-            bool isUpgrade = false;
             string existingVersion = "None";
 
             try
@@ -181,7 +228,6 @@ namespace WeConfigBluetoothAgent
                         {
                             var fileInfo = FileVersionInfo.GetVersionInfo(activeExe);
                             existingVersion = fileInfo.ProductVersion ?? fileInfo.FileVersion ?? "2.1.0";
-                            isUpgrade = true;
                             File.Move(activeExe, activeExe + $".{DateTime.Now.Ticks}.old");
                         }
                     }
@@ -191,7 +237,7 @@ namespace WeConfigBluetoothAgent
                 File.Copy(sourceExe, targetExe, true);
                 RegisterBrowserProtocol(targetExe);
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 RegisterBrowserProtocol(sourceExe);
             }
@@ -596,25 +642,43 @@ string baseUrl = GetBaseUrl(getEnvironment).TrimEnd('/');
 
                                         string requestedSession = ParseQueryString(requestUri.Query).GetValueOrDefault("sessionId", "");
                                         bool isHealthPath = requestUri.AbsolutePath.Equals("/health", StringComparison.OrdinalIgnoreCase);
-                                        bool sessionMatches = isHealthPath
-                                            && !string.IsNullOrWhiteSpace(sessionId)
-                                            && string.Equals(requestedSession, sessionId, StringComparison.Ordinal);
+                                        bool isUpdateStatusPath = requestUri.AbsolutePath.Equals("/update-status", StringComparison.OrdinalIgnoreCase);
 
-                                        statusCode = sessionMatches ? 200 : (isHealthPath ? 409 : 404);
-                                        reason = statusCode switch
+                                        if (isUpdateStatusPath)
                                         {
-                                            200 => "OK",
-                                            404 => "Not Found",
-                                            409 => "Conflict",
-                                            _ => "Error"
-                                        };
-                                        payload = new
+                                            statusCode = 200;
+                                            reason = "OK";
+                                            payload = _updateService?.State ?? new UpdateState
+                                            {
+                                                CurrentVersion = CURRENT_VERSION,
+                                                Status = UpdateStatus.Idle
+                                            };
+                                        }
+                                        else
                                         {
-                                            ok = sessionMatches,
-                                            running = true,
-                                            agentVersion = CURRENT_VERSION,
-                                            sessionId = sessionId
-                                        };
+                                            bool sessionMatches = isHealthPath
+                                                && !string.IsNullOrWhiteSpace(sessionId)
+                                                && string.Equals(requestedSession, sessionId, StringComparison.Ordinal);
+
+                                            statusCode = sessionMatches ? 200 : (isHealthPath ? 409 : 404);
+                                            reason = statusCode switch
+                                            {
+                                                200 => "OK",
+                                                404 => "Not Found",
+                                                409 => "Conflict",
+                                                _ => "Error"
+                                            };
+                                            payload = new
+                                            {
+                                                ok = sessionMatches,
+                                                running = true,
+                                                agentVersion = CURRENT_VERSION,
+                                                sessionId = sessionId,
+                                                updateStatus = _updateService?.State?.Status.ToString() ?? "Idle",
+                                                availableVersion = _updateService?.State?.AvailableVersion ?? "",
+                                                downloadProgressPercent = _updateService?.State?.DownloadProgressPercent ?? 0
+                                            };
+                                        }
                                     }
 
                                     string json = JsonSerializer.Serialize(payload);
@@ -683,7 +747,8 @@ string baseUrl = GetBaseUrl(getEnvironment).TrimEnd('/');
         {
             var paramDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (args.Length == 0) return paramDict;
-            string rawArg = args[0]; int questionMarkIdx = rawArg.IndexOf('?');
+            string rawArg = args.FirstOrDefault(a => a.Contains("session=", StringComparison.OrdinalIgnoreCase)) ?? args[0];
+            int questionMarkIdx = rawArg.IndexOf('?');
             if (questionMarkIdx == -1) return paramDict;
             foreach (string pair in rawArg.Substring(questionMarkIdx + 1).TrimEnd('/').Split('&'))
             {
