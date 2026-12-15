@@ -1,0 +1,15 @@
+# .NET build artifacts
+bin/
+obj/
+publish/
+release-artifacts/
+*.user
+*.suo
+*.pdb
+*.exe
+
+# IDE / OS
+.vs/
+.vscode/
+Thumbs.db
+.DS_Store
